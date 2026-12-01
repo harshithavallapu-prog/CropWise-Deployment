@@ -597,3 +597,38 @@ def db_test():
         return {"message": "MySQL connected successfully"}
     except Exception as e:
         return {"error": str(e)}            
+def custom_openapi():
+    if app.openapi_schema:
+        return app.openapi_schema
+
+    openapi_schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+    )
+
+    properties = {}
+    example = {}
+
+    for col in raw_feature_columns:
+        default = feature_defaults.get(col)
+
+        if isinstance(default, (int, float)) and not isinstance(default, bool):
+            properties[col] = {"type": "number"}
+            example[col] = default
+        else:
+            properties[col] = {"type": "string"}
+            example[col] = str(default) if default is not None else ""
+
+    openapi_schema["paths"]["/api/predict"]["post"]["requestBody"]["content"]["application/json"]["schema"] = {
+        "type": "object",
+        "properties": properties,
+        "example": example,
+    }
+
+    app.openapi_schema = openapi_schema
+    return app.openapi_schema
+
+
+app.openapi = custom_openapi
