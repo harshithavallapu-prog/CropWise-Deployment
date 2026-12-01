@@ -239,21 +239,33 @@ def get_assessments():
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 @app.delete("/api/assessment/{assessment_id}")
 def delete_assessment(assessment_id: int):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
 
+        # Delete linked predictions first
+        cursor.execute(
+            "DELETE FROM predictions WHERE assessment_id = %s",
+            (assessment_id,)
+        )
+
+        # Delete the assessment
         cursor.execute(
             "DELETE FROM assessments WHERE assessment_id = %s",
             (assessment_id,)
         )
 
         if cursor.rowcount == 0:
+            conn.rollback()
             cursor.close()
             conn.close()
-            raise HTTPException(status_code=404, detail="Assessment not found")
+            raise HTTPException(
+                status_code=404,
+                detail="Assessment not found"
+            )
 
         conn.commit()
         cursor.close()
@@ -265,6 +277,7 @@ def delete_assessment(assessment_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 @app.put("/api/assessment/{assessment_id}")
 def update_assessment(assessment_id: int, data: dict):
     try:
