@@ -7,8 +7,18 @@ import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.openapi.utils import get_openapi
 from pydantic import BaseModel
+import mysql.connector
+def get_db_connection():
+    return mysql.connector.connect(
+        host=os.getenv("DB_HOST"),
+        port=int(os.getenv("DB_PORT", 4000)),
+        user=os.getenv("DB_USER"),
+        password=os.getenv("DB_PASSWORD"),
+        database=os.getenv("DB_NAME", "cropwise_db"),
+        ssl_ca=os.getenv("DB_SSL_CA"),
+        ssl_verify_cert=True
+    )
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = Path(os.getenv("MODEL_PATH", BASE_DIR / "random_forest_model.joblib"))
@@ -81,7 +91,6 @@ def load_artifacts():
                 modes = train[col].mode(dropna=True)
                 feature_defaults[col] = modes.iloc[0] if len(modes) else "Unknown"
     training_df = raw
-
 
 def preprocess_one(payload: Dict[str, Any]) -> pd.DataFrame:
     # Only use the exact predictor columns retained by the notebook after DROP_COLUMNS.
@@ -202,6 +211,165 @@ def model_info():
         "preprocessing": "Notebook-compatible median/mode imputation + pandas get_dummies + saved-column alignment"
     }
 
+@app.get("/api/assessments")
+def get_assessments():
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT
+                a.*,
+                p.prediction_id,
+                p.risk_category,
+                p.confidence,
+                p.priority_score
+            FROM assessments AS a
+            LEFT JOIN predictions AS p
+                ON a.assessment_id = p.assessment_id
+            ORDER BY a.created_at DESC
+        """)
+
+        records = cursor.fetchall()
+
+        cursor.close()
+        conn.close()
+
+        return {"count": len(records), "assessments": records}
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+@app.delete("/api/assessment/{assessment_id}")
+def delete_assessment(assessment_id: int):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            "DELETE FROM assessments WHERE assessment_id = %s",
+            (assessment_id,)
+        )
+
+        if cursor.rowcount == 0:
+            cursor.close()
+            conn.close()
+            raise HTTPException(status_code=404, detail="Assessment not found")
+
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        return {"message": "Assessment deleted successfully"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+@app.put("/api/assessment/{assessment_id}")
+def update_assessment(assessment_id: int, data: dict):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        allowed_fields = [
+            "Farm_ID", "Plot_ID", "Crop_Type", "Crop_Growth_Stage",
+            "Soil_Texture_Type", "Season",
+            "Soil_Moisture_Current_10cm_Pct",
+            "Soil_Moisture_Current_20cm_Pct",
+            "Soil_Moisture_Current_40cm_Pct",
+            "Soil_Moisture_Current_60cm_Pct",
+            "Soil_Temperature_10cm_C", "Field_Capacity_Pct",
+            "Permanent_Wilting_Point_Pct", "Soil_Organic_Matter_Pct",
+            "Ambient_Air_Temperature_C", "Relative_Humidity_Pct",
+            "Precipitation_Past_24h_mm",
+            "Reference_Evapotranspiration_ET0_mm",
+            "Solar_Radiation_MJ_m2", "Wind_Speed_kmh",
+            "Normalized_Vegetation_Index_NDVI", "Canopy_Cover_Pct",
+            "Irrigation_Method", "Irrigation_Applied_48h_mm",
+            "Soil_Drainage_Class", "Soil_Bulk_Density_g_cm3"
+        ]
+
+        updates = {
+            key: value for key, value in data.items()
+            if key in allowed_fields
+        }
+
+        if not updates:
+            raise HTTPException(status_code=400, detail="No valid fields to update")
+
+        set_clause = ", ".join(f"{key} = %s" for key in updates)
+
+        values = list(updates.values())
+        values.append(assessment_id)
+
+        cursor.execute(
+            f"UPDATE assessments SET {set_clause} WHERE assessment_id = %s",
+            values
+        )
+
+        if cursor.rowcount == 0:
+            cursor.close()
+            conn.close()
+            raise HTTPException(status_code=404, detail="Assessment not found")
+
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        return {"message": "Assessment updated successfully"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+@app.post("/api/assessment")
+def save_assessment(payload: Dict[str, Any]):
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        columns = [
+            "Farm_ID", "Plot_ID", "Crop_Type", "Crop_Growth_Stage",
+            "Soil_Texture_Type", "Season",
+            "Soil_Moisture_Current_10cm_Pct",
+            "Soil_Moisture_Current_20cm_Pct",
+            "Soil_Moisture_Current_40cm_Pct",
+            "Soil_Moisture_Current_60cm_Pct",
+            "Soil_Temperature_10cm_C",
+            "Field_Capacity_Pct",
+            "Permanent_Wilting_Point_Pct",
+            "Soil_Organic_Matter_Pct",
+            "Ambient_Air_Temperature_C",
+            "Relative_Humidity_Pct",
+            "Precipitation_Past_24h_mm",
+            "Reference_Evapotranspiration_ET0_mm",
+            "Solar_Radiation_MJ_m2",
+            "Wind_Speed_kmh",
+            "Normalized_Vegetation_Index_NDVI",
+            "Canopy_Cover_Pct",
+            "Irrigation_Method",
+            "Irrigation_Applied_48h_mm",
+            "Soil_Drainage_Class",
+            "Soil_Bulk_Density_g_cm3"
+        ]
+
+        values = [payload.get(col) for col in columns]
+        placeholders = ", ".join(["%s"] * len(columns))
+        column_names = ", ".join(columns)
+
+        sql = f"INSERT INTO assessments ({column_names}) VALUES ({placeholders})"
+        cursor.execute(sql, values)
+
+        assessment_id = cursor.lastrowid
+        conn.commit()
+
+        cursor.close()
+        conn.close()
+
+        return {"message": "Assessment saved", "assessment_id": assessment_id}
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 @app.post("/api/predict")
 def predict(payload: Dict[str, Any]):
     try:
@@ -228,6 +396,45 @@ def predict(payload: Dict[str, Any]):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Prediction failed: {exc}")
 
+@app.post("/api/save-prediction")
+def save_prediction(payload: Dict[str, Any]):
+    try:
+        assessment_id = payload.get("assessment_id")
+        if not assessment_id:
+            raise HTTPException(status_code=400, detail="assessment_id is required")
+
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            """
+            INSERT INTO predictions
+            (assessment_id, risk_category, confidence, priority_score)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (
+                assessment_id,
+                payload.get("risk_category"),
+                payload.get("confidence"),
+                payload.get("priority_score")
+            )
+        )
+
+        prediction_id = cursor.lastrowid
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        return {
+            "message": "Prediction saved successfully",
+            "prediction_id": prediction_id,
+            "assessment_id": assessment_id
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 @app.get("/api/fields")
 def fields():
     # Create a current/latest-observation-per-plot demo ranking from the supplied dataset.
@@ -257,12 +464,57 @@ def fields():
                 "observation_date": str(row.get("Observation_Date", "")),
                 "data_source": "historical dataset observation; model-generated prediction"
             })
+        # Fetch website assessments and their saved predictions from MySQL
+        conn = get_db_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        cursor.execute("""
+            SELECT
+                a.Farm_ID,
+                a.Plot_ID,
+                a.Crop_Type,
+                a.Crop_Growth_Stage,
+                a.created_at,
+                p.risk_category,
+                p.priority_score
+            FROM assessments AS a
+            INNER JOIN predictions AS p
+                ON a.assessment_id = p.assessment_id
+            ORDER BY p.predicted_at DESC
+        """)
+
+        saved_records = cursor.fetchall()
+        cursor.close()
+        conn.close()
+        latest_saved_records = {}
+        for saved in saved_records:
+            key = (str(saved["Farm_ID"]), str(saved["Plot_ID"]))
+            if key not in latest_saved_records:
+                latest_saved_records[key] = saved
+
+        for saved in latest_saved_records.values():
+            records.append({
+                "farm_id": str(saved["Farm_ID"]),
+                "plot_id": str(saved["Plot_ID"]),
+                "crop_type": str(saved["Crop_Type"]),
+                "growth_stage": str(saved["Crop_Growth_Stage"]),
+                "risk_category": saved["risk_category"],
+                "priority_score": saved["priority_score"],
+                "priority_explanation": "Prediction saved from a website assessment.",
+                "main_contributor": "Website assessment",
+                "observation_date": str(saved["created_at"]),
+                "data_source": "website assessment; saved model prediction"
+            })
         # Waterlogging gets a separate review queue; other fields sorted by priority score.
         records.sort(key=lambda x: (x["risk_category"] == "Waterlogging Risk",
                                     -(x["priority_score"] if x["priority_score"] is not None else -1)))
         for i, item in enumerate(records, 1):
             item["rank"] = i
-        return {"count": len(records), "data_note": "Historical dataset-based predictions; not live field telemetry.", "fields": records}
+        return {
+    "count": len(records),
+    "data_note": "Includes historical dataset predictions and saved website assessments; historical records are not live field telemetry.",
+    "fields": records
+}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Could not create field ranking: {exc}")
 
@@ -305,50 +557,29 @@ def forecast(farm_id: str, plot_id: str):
     return {"farm_id": farm_id, "plot_id": plot_id,
             "values": {k: (None if pd.isna(row.get(k)) else row.get(k)) for k in keys},
             "note": "Values are taken from the supplied dataset. The current Random Forest classifier does not predict these forecast values."}
-def custom_openapi():
-    if app.openapi_schema:
-        return app.openapi_schema
+@app.get("/api/activity-summary")
+def activity_summary():
+    conn = get_db_connection()
+    cursor = conn.cursor()
 
-    schema = get_openapi(
-        title=app.title,
-        version=app.version,
-        description=app.description,
-        routes=app.routes,
-    )
+    cursor.execute("SELECT COUNT(*) FROM assessments")
+    assessments = cursor.fetchone()[0]
 
-    props = {}
+    cursor.execute("SELECT COUNT(*) FROM predictions")
+    predictions = cursor.fetchone()[0]
 
-    for col in raw_feature_columns:
-        default = feature_defaults.get(col)
+    cursor.close()
+    conn.close()
 
-        if pd.api.types.is_numeric_dtype(training_df[col]):
-            typ = "number"
-        else:
-            typ = "string"
-
-        if isinstance(default, (np.integer, np.floating)):
-            default = default.item()
-
-        if isinstance(default, (str, int, float, bool)) and not (
-            isinstance(default, float) and not np.isfinite(default)
-        ):
-            props[col] = {"type": typ, "default": default}
-        else:
-            props[col] = {"type": typ}
-
-    schema.setdefault("components", {}).setdefault("schemas", {})["PredictionInput"] = {
-        "title": "PredictionInput",
-        "type": "object",
-        "properties": props,
+    return {
+        "website_assessments": assessments,
+        "saved_predictions": predictions
     }
-
-    schema["paths"]["/api/predict"]["post"]["requestBody"]["content"]["application/json"]["schema"] = {
-        "$ref": "#/components/schemas/PredictionInput"
-    }
-
-    app.openapi_schema = schema
-    return schema
-
-
-app.openapi = custom_openapi
-
+@app.get("/api/db-test")
+def db_test():
+    try:
+        conn = get_db_connection()
+        conn.close()
+        return {"message": "MySQL connected successfully"}
+    except Exception as e:
+        return {"error": str(e)}            
